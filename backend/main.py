@@ -1,5 +1,7 @@
 from fastapi import Request
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi import Depends
+import secrets
 from fastapi import FastAPI, Path, HTTPException, Query
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -7,21 +9,34 @@ from pydantic import BaseModel, Field, computed_field
 from typing import Annotated, Literal, Optional
 import json
 from routers import users, forecast  # import router
-from sqlalchemy.orm import Session
-from database import get_db, init_db, PatientDB
-from contextlib import asynccontextmanager
 
-# Lifespan event handler
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    # Startup
-    init_db()
-    print("Database initialized successfully!")
-    yield
-    # Shutdown (if needed)
-    print("Application shutting down")
 
-app=FastAPI(lifespan=lifespan)
+app=FastAPI()
+
+# Simple in-memory user store (for demo)
+USERS = {
+    "admin": "admin123",
+    "doctor": "docpass",
+    "jsp": "jsp"
+}
+
+# Simple token for demo (in production, use JWT)
+FAKE_TOKEN = "mysecrettoken"
+
+# /login endpoint
+@app.post("/login")
+async def login(credentials: dict):
+    username = credentials.get("username")
+    password = credentials.get("password")
+    if not username or not password:
+        raise HTTPException(status_code=400, detail="Username and password required")
+    # Constant-time comparison for security
+    if username in USERS and secrets.compare_digest(USERS[username], password):
+        return {"token": FAKE_TOKEN}
+    raise HTTPException(status_code=401, detail="Invalid username or password")
+
+
+
 
 # Enable CORS to allow frontend to communicate with backend
 app.add_middleware(
@@ -75,141 +90,102 @@ class PatientUpdate(BaseModel):
     weight: Annotated[Optional[float], Field(default=None, gt=0)]
 
 
-# Helper function to convert DB model to Pydantic model with computed fields
-def db_patient_to_pydantic(db_patient: PatientDB) -> Patient:
-    return Patient(
-        id=db_patient.id,
-        name=db_patient.name,
-        city=db_patient.city,
-        age=db_patient.age,
-        gender=db_patient.gender,
-        height=db_patient.height,
-        weight=db_patient.weight
-    )
+def load_data():
+    with open('data/patients.json', 'r') as f:
+        data = json.load(f)
+
+    return data
 
 
-# Old JSON-based functions - REPLACED WITH DATABASE
-# def load_data():
-#     with open('data/patients.json', 'r') as f:
-#         data = json.load(f)
-#     return data
+def save_data(data):
+    with open('data/patients.json', 'w') as f:
+        json.dump(data, f)
+        
 
-# def save_data(data):
-#     with open('data/patients.json', 'w') as f:
-#         json.dump(data, f)
-    
+@app.get("/", summary="Health check")
+def health():
+    """Returns a message confirming the API is running."""
+    return {"message": "Patient Management System API is running"}
 
-@app.get("/")
-def hello():
-    return {'message':'Patient Management System API'}
-
-@app.get('/about')
+@app.get('/about',summary="About the API")
 def about():
+    '''Returns a message about the API functionality.'''
     return {'message': 'A fully functional API to manage your patient records'}
 
-@app.get('/view')
-def view(db: Session = Depends(get_db)):
-    # Query all patients from database
-    patients = db.query(PatientDB).all()
-    
-    # Convert to dictionary format matching original JSON structure
-    result = {}
-    for patient in patients:
-        patient_pydantic = db_patient_to_pydantic(patient)
-        result[patient.id] = patient_pydantic.model_dump(exclude=['id'])
-    
-    return result
+@app.get('/view', summary="View all patients")
+def view():
+    '''Returns all patient records as a list of dictionaries.'''
+    data = load_data()
+    return data
 
-@app.get('/patient/{patient_id}')
-def view_patient(patient_id: str = Path(..., description='ID of the patient in the DB', examples=['P001']), db: Session = Depends(get_db)):
-    # Query patient from database
-    patient = db.query(PatientDB).filter(PatientDB.id == patient_id).first()
-    
-    if not patient:
-        raise HTTPException(status_code=404, detail='Patient not found')
-    
-    # Convert to pydantic model to get computed fields
-    patient_pydantic = db_patient_to_pydantic(patient)
-    return patient_pydantic.model_dump(exclude=['id'])
+@app.get('/patient/{patient_id}', summary="View a specific patient")
+def view_patient(patient_id: str = Path(..., description='ID of the patient in the DB', example='P001')):
+    '''Returns the details of a specific patient by ID.'''
+    # load all the patients
+    data = load_data()
+    if patient_id in data:
+        return data[patient_id]
+    raise HTTPException(status_code=404, detail='Patient not found')
 
-@app.get('/sort')
-def sort_patients(sort_by: str = Query(..., description='Sort on the basis of height, weight or bmi'), order: str = Query('asc', description='sort in asc or desc order'), db: Session = Depends(get_db)):
+@app.get('/sort', summary="Sort patients")
+def sort_patients(sort_by: str = Query(..., description='Sort on the basis of height, weight or bmi'), order: str = Query('asc', description='sort in asc or desc order')):
+    '''Returns the list of patients sorted by the specified field and order.'''
     valid_fields = ['height', 'weight', 'bmi']
     if sort_by not in valid_fields:
         raise HTTPException(status_code=400, detail=f'Invalid field select from {valid_fields}')
     if order not in ['asc', 'desc']:
         raise HTTPException(status_code=400, detail='Invalid order select between asc and desc')
-    
-    # Query all patients from database
-    patients = db.query(PatientDB).all()
-    
-    # Convert to pydantic models to get computed BMI
-    patients_with_computed = [db_patient_to_pydantic(p) for p in patients]
-    
-    # Sort based on the field
+    data = load_data()
     sort_order = True if order=='desc' else False
-    sorted_data = sorted(patients_with_computed, key=lambda x: getattr(x, sort_by), reverse=sort_order)
-    
-    # Convert to dict format
-    return [p.model_dump() for p in sorted_data]
+    sorted_data = sorted(data.values(), key=lambda x: x.get(sort_by, 0), reverse=sort_order)
+    return sorted_data
 
 
-@app.post('/create')
-def create_patient(patient: Patient, db: Session = Depends(get_db)):
-    # Check if the patient already exists in database
-    existing_patient = db.query(PatientDB).filter(PatientDB.id == patient.id).first()
-    if existing_patient:
+@app.post('/create', summary="Create a new patient")
+def create_patient(patient: Patient):
+    '''Creates a new patient record.'''
+    # load existing data
+    data = load_data()
+    # check if the patient already exists
+    if patient.id in data:
         raise HTTPException(status_code=400, detail='Patient already exists')
-    
-    # Create new patient in database
-    new_patient = PatientDB(
-        id=patient.id,
-        name=patient.name,
-        city=patient.city,
-        age=patient.age,
-        gender=patient.gender,
-        height=patient.height,
-        weight=patient.weight
-    )
-    
-    db.add(new_patient)
-    db.commit()
-    db.refresh(new_patient)
-    
+    # new patient add to the database
+    data[patient.id] = patient.model_dump(exclude=['id'])
+    # save into the json file
+    save_data(data)
     return JSONResponse(status_code=201, content={'message':'patient created successfully'})
 
 
-@app.put('/edit/{patient_id}')
-def update_patient(patient_id: str, patient_update: PatientUpdate, db: Session = Depends(get_db)):
-    # Find patient in database
-    db_patient = db.query(PatientDB).filter(PatientDB.id == patient_id).first()
-    if not db_patient:
+@app.put('/edit/{patient_id}', summary="Edit an existing patient")
+def update_patient(patient_id: str, patient_update: PatientUpdate):
+    '''Updates an existing patient record.'''
+    data = load_data()
+    if patient_id not in data:
         raise HTTPException(status_code=404, detail='Patient not found')
-    
-    # Update only provided fields
-    update_data = patient_update.model_dump(exclude_unset=True)
-    for key, value in update_data.items():
-        setattr(db_patient, key, value)
-    
-    db.commit()
-    db.refresh(db_patient)
-    
+    existing_patient_info = data[patient_id]
+    updated_patient_info = patient_update.model_dump(exclude_unset=True)
+    for key, value in updated_patient_info.items():
+        existing_patient_info[key] = value
+    #existing_patient_info -> pydantic object -> updated bmi + verdict
+    existing_patient_info['id'] = patient_id
+    patient_pydandic_obj = Patient(**existing_patient_info)
+    #-> pydantic object -> dict
+    existing_patient_info = patient_pydandic_obj.model_dump(exclude='id')
+    # add this dict to data
+    data[patient_id] = existing_patient_info
+    # save data
+    save_data(data)
     return JSONResponse(status_code=200, content={'message':'patient updated'})
 
 
-@app.delete('/delete/{patient_id}')
-def delete_patient(patient_id: str, db: Session = Depends(get_db)):
-    # Find patient in database
-    db_patient = db.query(PatientDB).filter(PatientDB.id == patient_id).first()
-    if not db_patient:
+@app.delete('/delete/{patient_id}', summary="Delete a patient")
+def delete_patient(patient_id: str):
+    '''Deletes a patient record by ID.'''   
+    # load data
+    data = load_data()
+    if patient_id not in data:
         raise HTTPException(status_code=404, detail='Patient not found')
-    
-    db.delete(db_patient)
-    db.commit()
-    
+    del data[patient_id]
+    save_data(data)
     return JSONResponse(status_code=200, content={'message':'patient deleted'})
 
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8000)
